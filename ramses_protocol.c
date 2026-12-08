@@ -6,6 +6,7 @@
 #include "ramses_protocol.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- Header bitfield constants (per evofw3 message.c) ---- */
@@ -90,7 +91,6 @@ static bool flags_to_header(RamsesFrameType type, uint8_t flags, uint8_t* out_he
 
 static uint8_t count_fixed_prefix_len(uint8_t header) {
     uint8_t flags = header_to_flags(header);
-    /* Header (1) + present addresses (3 each) + params (1 each) + opcode (2) + len (1) */
     uint8_t n = 1U;
     if((flags & RAMSES_FLAG_ADDR0) != 0U) n = (uint8_t)(n + 3U);
     if((flags & RAMSES_FLAG_ADDR1) != 0U) n = (uint8_t)(n + 3U);
@@ -154,6 +154,27 @@ static void format_temp_centic(int16_t centic, char* out, size_t out_size) {
     snprintf(out, out_size, "%s%ld.%02ldC", neg ? "-" : "", (long)whole, (long)frac);
 }
 
+static int hex_nibble(char c) {
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static bool parse_hex_u16(const char* s, uint16_t* out) {
+    if(!s || strlen(s) != 4U) {
+        return false;
+    }
+    uint16_t v = 0U;
+    for(size_t i = 0U; i < 4U; i++) {
+        int n = hex_nibble(s[i]);
+        if(n < 0) return false;
+        v = (uint16_t)((v << 4U) | (uint16_t)n);
+    }
+    *out = v;
+    return true;
+}
+
 /* ---- Public Node ID API ---- */
 
 void ramses_node_id_encode(const RamsesNodeId* node, uint8_t out[3]) {
@@ -184,14 +205,18 @@ void ramses_node_id_format(const RamsesNodeId* node, char* out, size_t out_size)
         snprintf(out, out_size, "--:------");
         return;
     }
-    snprintf(out, out_size, "%02u:%06lu", (unsigned)(node->type & 0x3FU), (unsigned long)(node->id & 0x3FFFFUL));
+    snprintf(
+        out,
+        out_size,
+        "%02u:%06lu",
+        (unsigned)(node->type & 0x3FU),
+        (unsigned long)(node->id & 0x3FFFFUL));
 }
 
 bool ramses_node_id_parse(const char* str, RamsesNodeId* node) {
     if(!str || !node) {
         return false;
     }
-    /* Expected format: "XX:XXXXXX" where XX is 00..63 and XXXXXX is 000000..262143 */
     if(strlen(str) != 9U || str[2] != ':') {
         return false;
     }
@@ -216,6 +241,54 @@ bool ramses_node_id_parse(const char* str, RamsesNodeId* node) {
     node->id = id;
     node->valid = true;
     return true;
+}
+
+bool ramses_node_id_equal(const RamsesNodeId* a, const RamsesNodeId* b) {
+    if(!a || !b || !a->valid || !b->valid) {
+        return false;
+    }
+    return (a->type == b->type) && (a->id == b->id);
+}
+
+const char* ramses_device_class_name(uint8_t dev_type) {
+    switch(dev_type) {
+    case 1U:
+        return "CTL";
+    case 2U:
+        return "UFC";
+    case 3U:
+        return "STG";
+    case 4U:
+        return "TRV";
+    case 7U:
+        return "DHW";
+    case 10U:
+        return "OTB";
+    case 12U:
+        return "DTS";
+    case 13U:
+        return "BDR";
+    case 18U:
+        return "HGI";
+    case 22U:
+        return "THM";
+    case 23U:
+        return "PRG";
+    case 29U:
+        return "FAN";
+    case 30U:
+        return "RFG";
+    case 32U:
+        return "REM";
+    case 34U:
+        return "STA";
+    case 37U:
+        return "VNT";
+    case 63U:
+        return "NUL";
+    default:
+        return "DEV";
+    }
 }
 
 RamsesNodeId ramses_packet_get_src(const RamsesPacket* pkt) {
@@ -296,7 +369,6 @@ bool ramses_packet_parse(const uint8_t* raw, size_t raw_len, int16_t rssi_dbm, R
     out->rssi_dbm = rssi_dbm;
 
     uint8_t header = raw[0];
-    /* Top two bits of RAMSES-II header must be zero */
     if((header & 0xC0U) != 0U) {
         return false;
     }
@@ -328,7 +400,6 @@ bool ramses_packet_parse(const uint8_t* raw, size_t raw_len, int16_t rssi_dbm, R
         out->param[1] = raw[pos++];
     }
 
-    /* Need opcode (2) + len (1) + checksum (1) at minimum */
     if(pos + 4U > raw_len) {
         return false;
     }
@@ -341,7 +412,6 @@ bool ramses_packet_parse(const uint8_t* raw, size_t raw_len, int16_t rssi_dbm, R
         return false;
     }
 
-    /* Strict length check: header..len + payload_len + 1 checksum byte == raw_len */
     if(pos + (size_t)out->payload_len + 1U != raw_len) {
         return false;
     }
@@ -430,10 +500,8 @@ size_t ramses_packet_serialize_ota(const RamsesPacket* pkt, uint8_t* out_fifo, s
         .overflow = false,
     };
 
-    /* Lead-in mark bit so first start bit has a crisp 1->0 edge */
     ota_packer_push_bit(&packer, 1U);
 
-    /* Standard evofw3 TX prefix: 5x 0x55 preamble, 0xFF 0x00 sync, 0x33 0x55 0x53 header */
     static const uint8_t k_prefix[] = {
         RAMSES_PREAMBLE_BYTE,
         RAMSES_PREAMBLE_BYTE,
@@ -450,7 +518,6 @@ size_t ramses_packet_serialize_ota(const RamsesPacket* pkt, uint8_t* out_fifo, s
         ota_packer_push_uart_byte(&packer, k_prefix[i]);
     }
 
-    /* Manchester-encoded message bytes (high nibble first, then low nibble, per evofw3) */
     for(size_t i = 0U; i < raw_len; i++) {
         uint8_t hi_sym = ramses_manchester_encode_nibble((uint8_t)(raw[i] >> 4U));
         uint8_t lo_sym = ramses_manchester_encode_nibble((uint8_t)(raw[i] & 0x0FU));
@@ -458,13 +525,11 @@ size_t ramses_packet_serialize_ota(const RamsesPacket* pkt, uint8_t* out_fifo, s
         ota_packer_push_uart_byte(&packer, lo_sym);
     }
 
-    /* Standard evofw3 TX suffix: 0x35 trailer + 0x55 training */
     ota_packer_push_uart_byte(&packer, RAMSES_TRAILER_BYTE);
     ota_packer_push_uart_byte(&packer, RAMSES_PREAMBLE_BYTE);
 
     ota_packer_flush(&packer);
 
-    /* Append one idle mark octet so PA ramps down cleanly after final stop bit */
     if(!packer.overflow && packer.byte_pos < packer.cap) {
         packer.buf[packer.byte_pos++] = 0xFFU;
     }
@@ -508,9 +573,7 @@ static RamsesStreamStatus rx_stream_on_uart_byte(
         return RamsesStreamContinue;
     }
 
-    /* FrameStateMessage */
     if(byte == RAMSES_TRAILER_BYTE) {
-        /* Must finish on an even Manchester byte boundary */
         if(s->man_nibble_count != 0U || s->raw_len < 8U) {
             return RamsesStreamError;
         }
@@ -537,7 +600,6 @@ static RamsesStreamStatus rx_stream_on_uart_byte(
         }
         s->raw_buf[s->raw_len++] = s->current_byte;
 
-        /* Early length tracking so malformed runaway frames abort immediately */
         if(s->raw_len == 1U) {
             if((s->raw_buf[0] & 0xC0U) != 0U) {
                 return RamsesStreamError;
@@ -574,7 +636,6 @@ RamsesStreamStatus ramses_rx_stream_feed(
 
     for(size_t i = 0U; i < count; i++) {
         uint8_t octet = fifo_bytes[i];
-        /* CC1101 clocks demodulated bits MSB-first into each FIFO byte */
         for(int bit_pos = 7; bit_pos >= 0; bit_pos--) {
             uint8_t bit = (uint8_t)((octet >> (uint8_t)bit_pos) & 1U);
 
@@ -612,7 +673,6 @@ RamsesStreamStatus ramses_rx_stream_feed(
                         return st;
                     }
                 } else {
-                    /* Framing error (e.g., UART break 0x00 during evofw3 tx_prime) */
                     if(stream->frame_state == FrameStateMessage) {
                         return RamsesStreamError;
                     }
@@ -631,7 +691,7 @@ RamsesStreamStatus ramses_rx_stream_feed(
     return RamsesStreamContinue;
 }
 
-/* ---- Telemetry Opcode Decoding & Builders ---- */
+/* ---- Telemetry Opcode Decoding ---- */
 
 const char* ramses_frame_type_str(RamsesFrameType type) {
     switch(type) {
@@ -650,14 +710,32 @@ const char* ramses_frame_type_str(RamsesFrameType type) {
 
 const char* ramses_opcode_name(uint16_t opcode) {
     switch(opcode) {
-    case RAMSES_OPCODE_AMBIENT_TEMP:
-        return "Ambient Temp";
-    case RAMSES_OPCODE_SETPOINT:
-        return "Target Setpt";
+    case RAMSES_OPCODE_ZONE_NAME:
+        return "Zone Name";
     case RAMSES_OPCODE_HEAT_DEMAND:
         return "Heat Demand";
+    case RAMSES_OPCODE_BATTERY:
+        return "Battery";
+    case RAMSES_OPCODE_DHW_TEMP:
+        return "DHW Temp";
+    case RAMSES_OPCODE_SYNC_CYCLE:
+        return "Sync Cycle";
     case RAMSES_OPCODE_PAIRING:
         return "Node Pairing";
+    case RAMSES_OPCODE_FAN_SPEED:
+        return "HVAC Fan";
+    case RAMSES_OPCODE_SETPOINT:
+        return "Target Setpt";
+    case RAMSES_OPCODE_AMBIENT_TEMP:
+        return "Ambient Temp";
+    case RAMSES_OPCODE_ZONE_DEMAND:
+        return "Zone Demand";
+    case RAMSES_OPCODE_HVAC_STATUS:
+        return "HVAC Status";
+    case RAMSES_OPCODE_BOILER_STAT:
+        return "Boiler Stat";
+    case RAMSES_OPCODE_ACTUATOR_MOD:
+        return "Actuator Mod";
     default:
         return "Raw Opcode";
     }
@@ -694,7 +772,8 @@ void ramses_decode_telemetry(const RamsesPacket* pkt, RamsesTelemetry* out) {
                 snprintf(out->value_str, sizeof(out->value_str), "Ambient: %s", tbuf);
             }
         } else {
-            snprintf(out->value_str, sizeof(out->value_str), "Ambient: len=%u", (unsigned)pkt->payload_len);
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Ambient: len=%u", (unsigned)pkt->payload_len);
         }
         break;
 
@@ -720,32 +799,199 @@ void ramses_decode_telemetry(const RamsesPacket* pkt, RamsesTelemetry* out) {
                 snprintf(out->value_str, sizeof(out->value_str), "Target: %s", tbuf);
             }
         } else {
-            snprintf(out->value_str, sizeof(out->value_str), "Target: len=%u", (unsigned)pkt->payload_len);
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Target: len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_DHW_TEMP:
+        if(pkt->payload_len >= 3U) {
+            out->decoded = true;
+            out->zone_idx = pkt->payload[0];
+            out->temp_centic =
+                (int16_t)(((uint16_t)pkt->payload[1] << 8U) | (uint16_t)pkt->payload[2]);
+            out->temp_valid = (out->temp_centic != RAMSES_TEMP_UNAVAILABLE);
+            char tbuf[16];
+            format_temp_centic(out->temp_centic, tbuf, sizeof(tbuf));
+            snprintf(out->value_str, sizeof(out->value_str), "DHW: %s", tbuf);
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "DHW: len=%u", (unsigned)pkt->payload_len);
         }
         break;
 
     case RAMSES_OPCODE_HEAT_DEMAND:
+    case RAMSES_OPCODE_ZONE_DEMAND:
         if(pkt->payload_len >= 2U) {
             out->decoded = true;
             out->zone_idx = pkt->payload[0];
             out->demand_raw = pkt->payload[1];
+            const char* pfx = (pkt->opcode == RAMSES_OPCODE_ZONE_DEMAND) ? "ZDem" : "Demand";
             if(out->demand_raw <= 0xC8U) {
+                out->demand_valid = true;
                 out->demand_pct = (uint8_t)(((uint16_t)out->demand_raw * 100U + 100U) / 200U);
                 snprintf(
                     out->value_str,
                     sizeof(out->value_str),
-                    "Demand: %u%% (dom %02X)",
+                    "%s: %u%% (%02X)",
+                    pfx,
                     (unsigned)out->demand_pct,
                     (unsigned)out->zone_idx);
             } else {
                 snprintf(
                     out->value_str,
                     sizeof(out->value_str),
-                    "Demand: N/A (raw %02X)",
+                    "%s: N/A (%02X)",
+                    pfx,
                     (unsigned)out->demand_raw);
             }
         } else {
-            snprintf(out->value_str, sizeof(out->value_str), "Demand: len=%u", (unsigned)pkt->payload_len);
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Demand: len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_BATTERY:
+        if(pkt->payload_len >= 3U) {
+            out->decoded = true;
+            out->zone_idx = pkt->payload[0];
+            uint8_t raw_bat = pkt->payload[1];
+            out->battery_low = (pkt->payload[2] == 0x00U);
+            out->battery_valid = true;
+            if(raw_bat == 0xFFU) {
+                out->battery_pct = 100U;
+            } else if(raw_bat <= 0xC8U) {
+                out->battery_pct = (uint8_t)(((uint16_t)raw_bat * 100U + 100U) / 200U);
+            } else {
+                out->battery_pct = 100U;
+            }
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "Batt: %u%%%s",
+                (unsigned)out->battery_pct,
+                out->battery_low ? " LOW!" : "");
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Batt: len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_SYNC_CYCLE:
+        if(pkt->payload_len >= 3U) {
+            out->decoded = true;
+            uint16_t tenths =
+                (uint16_t)(((uint16_t)pkt->payload[1] << 8U) | (uint16_t)pkt->payload[2]);
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "Sync: %u.%us",
+                (unsigned)(tenths / 10U),
+                (unsigned)(tenths % 10U));
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Sync: len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_ZONE_NAME:
+        if(pkt->payload_len >= 3U) {
+            out->decoded = true;
+            out->zone_idx = pkt->payload[0];
+            char name[21];
+            size_t j = 0U;
+            for(size_t i = 2U; i < pkt->payload_len && j < 20U; i++) {
+                uint8_t c = pkt->payload[i];
+                if(c == 0x00U || c == 0x7FU) {
+                    break;
+                }
+                if(c >= 0x20U && c <= 0x7EU) {
+                    name[j++] = (char)c;
+                }
+            }
+            name[j] = '\0';
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "Z%u: %s",
+                (unsigned)out->zone_idx,
+                j > 0U ? name : "(unnamed)");
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "ZoneName len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_BOILER_STAT:
+    case RAMSES_OPCODE_ACTUATOR_MOD:
+        if(pkt->payload_len >= 3U) {
+            out->decoded = true;
+            uint8_t mod_raw = pkt->payload[2];
+            uint8_t mod_pct =
+                (mod_raw <= 0xC8U) ? (uint8_t)(((uint16_t)mod_raw * 100U + 100U) / 200U) : 0U;
+            bool active = (pkt->payload[1] != 0x00U);
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "%s: %s %u%%",
+                (pkt->opcode == RAMSES_OPCODE_BOILER_STAT) ? "Boiler" : "Act",
+                active ? "ON" : "OFF",
+                (unsigned)mod_pct);
+        } else {
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "ActStat len=%u",
+                (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_FAN_SPEED:
+        if(pkt->payload_len >= 2U) {
+            out->decoded = true;
+            uint8_t spd = pkt->payload[1];
+            uint8_t max_spd = (pkt->payload_len >= 3U) ? pkt->payload[2] : 3U;
+            snprintf(
+                out->value_str,
+                sizeof(out->value_str),
+                "Fan: spd %u/%u",
+                (unsigned)spd,
+                (unsigned)max_spd);
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Fan: len=%u", (unsigned)pkt->payload_len);
+        }
+        break;
+
+    case RAMSES_OPCODE_HVAC_STATUS:
+        if(pkt->payload_len >= 12U) {
+            out->decoded = true;
+            uint8_t rh = pkt->payload[6];
+            uint16_t co2 =
+                (uint16_t)(((uint16_t)pkt->payload[4] << 8U) | (uint16_t)pkt->payload[5]);
+            int16_t t_in =
+                (int16_t)(((uint16_t)pkt->payload[8] << 8U) | (uint16_t)pkt->payload[9]);
+            char tbuf[16];
+            format_temp_centic(t_in, tbuf, sizeof(tbuf));
+            if(co2 != 0x7FFFU && co2 != 0xFFFFU && co2 > 0U) {
+                snprintf(
+                    out->value_str,
+                    sizeof(out->value_str),
+                    "HVAC %s %u%% %uppm",
+                    tbuf,
+                    (unsigned)(rh <= 100U ? rh : 0U),
+                    (unsigned)co2);
+            } else {
+                snprintf(
+                    out->value_str,
+                    sizeof(out->value_str),
+                    "HVAC %s RH:%u%%",
+                    tbuf,
+                    (unsigned)(rh <= 100U ? rh : 0U));
+            }
+        } else {
+            snprintf(
+                out->value_str, sizeof(out->value_str), "HVAC: len=%u", (unsigned)pkt->payload_len);
         }
         break;
 
@@ -767,7 +1013,8 @@ void ramses_decode_telemetry(const RamsesPacket* pkt, RamsesTelemetry* out) {
                 nbuf,
                 (unsigned)out->zone_count);
         } else {
-            snprintf(out->value_str, sizeof(out->value_str), "Pairing: len=%u", (unsigned)pkt->payload_len);
+            snprintf(
+                out->value_str, sizeof(out->value_str), "Pairing: len=%u", (unsigned)pkt->payload_len);
         }
         break;
 
@@ -806,7 +1053,6 @@ size_t ramses_format_log_line(const RamsesPacket* pkt, char* out, size_t out_siz
     ramses_node_id_format(&pkt->addr[1], a1, sizeof(a1));
     ramses_node_id_format(&pkt->addr[2], a2, sizeof(a2));
 
-    /* evofw3 prints positive RSSI attenuation (e.g., -45 dBm -> "045") */
     int rssi_att = (pkt->rssi_dbm < 0) ? -pkt->rssi_dbm : pkt->rssi_dbm;
     if(rssi_att > 199) rssi_att = 199;
 
@@ -845,15 +1091,137 @@ size_t ramses_format_log_line(const RamsesPacket* pkt, char* out, size_t out_siz
     return pos;
 }
 
-void ramses_build_setpoint_frame(
+bool ramses_parse_evofw3_tx_line(const char* line, RamsesPacket* out_pkt) {
+    if(!line || !out_pkt) {
+        return false;
+    }
+
+    char copy[RAMSES_LOG_LINE_LEN];
+    snprintf(copy, sizeof(copy), "%s", line);
+
+    /* Strip comments and trailing CR/LF */
+    char* hash = strchr(copy, '#');
+    if(hash) *hash = '\0';
+
+    char* tokens[10];
+    size_t ntok = 0U;
+    char* p = copy;
+    while(*p != '\0' && ntok < 10U) {
+        while(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if(*p == '\0') break;
+        tokens[ntok++] = p;
+        while(*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        if(*p != '\0') *p++ = '\0';
+    }
+
+    /*
+     * Expected tokens:
+     *   [optional RSSI/"---"] <VERB> <SEQ> <ADDR0> <ADDR1> <ADDR2> <OPCODE> <LEN> [PAYLOAD_HEX]
+     */
+    size_t idx = 0U;
+    if(ntok < 7U) {
+        return false;
+    }
+
+    RamsesFrameType verb;
+    if(strcmp(tokens[0], "RQ") == 0) {
+        verb = RamsesFrameTypeRQ;
+    } else if(strcmp(tokens[0], "I") == 0) {
+        verb = RamsesFrameTypeI;
+    } else if(strcmp(tokens[0], "W") == 0) {
+        verb = RamsesFrameTypeW;
+    } else if(strcmp(tokens[0], "RP") == 0) {
+        verb = RamsesFrameTypeRP;
+    } else {
+        /* Try skipping leading RSSI / "---" token */
+        if(ntok < 8U) return false;
+        idx = 1U;
+        if(strcmp(tokens[1], "RQ") == 0) {
+            verb = RamsesFrameTypeRQ;
+        } else if(strcmp(tokens[1], "I") == 0) {
+            verb = RamsesFrameTypeI;
+        } else if(strcmp(tokens[1], "W") == 0) {
+            verb = RamsesFrameTypeW;
+        } else if(strcmp(tokens[1], "RP") == 0) {
+            verb = RamsesFrameTypeRP;
+        } else {
+            return false;
+        }
+    }
+
+    if(ntok < idx + 7U) {
+        return false;
+    }
+
+    memset(out_pkt, 0, sizeof(*out_pkt));
+    out_pkt->type = verb;
+
+    /* Param0 (sequence) */
+    const char* seq_tok = tokens[idx + 1U];
+    if(strcmp(seq_tok, "---") != 0) {
+        unsigned long seq_v = strtoul(seq_tok, NULL, 10);
+        if(seq_v > 255UL) return false;
+        out_pkt->flags |= RAMSES_FLAG_PARAM0;
+        out_pkt->param[0] = (uint8_t)seq_v;
+    }
+
+    /* Addresses 0..2 */
+    for(uint8_t a = 0U; a < 3U; a++) {
+        const char* atok = tokens[idx + 2U + a];
+        if(strcmp(atok, "--:------") != 0) {
+            if(!ramses_node_id_parse(atok, &out_pkt->addr[a])) {
+                return false;
+            }
+            out_pkt->flags |= (uint8_t)(RAMSES_FLAG_ADDR0 << a);
+        }
+    }
+
+    /* Verify address combination is representable in RAMSES-II header */
+    uint8_t hdr_check = 0U;
+    if(!flags_to_header(out_pkt->type, out_pkt->flags, &hdr_check)) {
+        return false;
+    }
+
+    /* Opcode */
+    if(!parse_hex_u16(tokens[idx + 5U], &out_pkt->opcode)) {
+        return false;
+    }
+
+    /* Length */
+    unsigned long plen = strtoul(tokens[idx + 6U], NULL, 10);
+    if(plen > RAMSES_MAX_PAYLOAD_LEN) {
+        return false;
+    }
+    out_pkt->payload_len = (uint8_t)plen;
+
+    /* Payload hex */
+    if(out_pkt->payload_len > 0U) {
+        if(ntok < idx + 8U) {
+            return false;
+        }
+        const char* hex = tokens[idx + 7U];
+        if(strlen(hex) != (size_t)out_pkt->payload_len * 2U) {
+            return false;
+        }
+        for(size_t i = 0U; i < out_pkt->payload_len; i++) {
+            int hi = hex_nibble(hex[i * 2U]);
+            int lo = hex_nibble(hex[i * 2U + 1U]);
+            if(hi < 0 || lo < 0) return false;
+            out_pkt->payload[i] = (uint8_t)(((unsigned)hi << 4U) | (unsigned)lo);
+        }
+    }
+
+    out_pkt->checksum_valid = true;
+    return true;
+}
+
+/* ---- Standard Telemetry Frame Builders ---- */
+
+static void build_common_header(
     RamsesPacket* pkt,
     const RamsesNodeId* src,
     const RamsesNodeId* dst,
-    uint8_t zone_idx,
-    int16_t setpoint_centic) {
-    if(!pkt || !src) {
-        return;
-    }
+    uint16_t opcode) {
     memset(pkt, 0, sizeof(*pkt));
     pkt->type = RamsesFrameTypeI;
     pkt->addr[0] = *src;
@@ -868,8 +1236,35 @@ void ramses_build_setpoint_frame(
         pkt->addr[2] = *src;
         pkt->addr[2].valid = true;
     }
+    pkt->opcode = opcode;
+}
 
-    pkt->opcode = RAMSES_OPCODE_SETPOINT;
+void ramses_build_ambient_frame(
+    RamsesPacket* pkt,
+    const RamsesNodeId* src,
+    const RamsesNodeId* dst,
+    uint8_t zone_idx,
+    int16_t temp_centic) {
+    if(!pkt || !src) {
+        return;
+    }
+    build_common_header(pkt, src, dst, RAMSES_OPCODE_AMBIENT_TEMP);
+    pkt->payload_len = 3U;
+    pkt->payload[0] = zone_idx;
+    pkt->payload[1] = (uint8_t)(((uint16_t)temp_centic >> 8U) & 0xFFU);
+    pkt->payload[2] = (uint8_t)((uint16_t)temp_centic & 0xFFU);
+}
+
+void ramses_build_setpoint_frame(
+    RamsesPacket* pkt,
+    const RamsesNodeId* src,
+    const RamsesNodeId* dst,
+    uint8_t zone_idx,
+    int16_t setpoint_centic) {
+    if(!pkt || !src) {
+        return;
+    }
+    build_common_header(pkt, src, dst, RAMSES_OPCODE_SETPOINT);
     pkt->payload_len = 3U;
     pkt->payload[0] = zone_idx;
     pkt->payload[1] = (uint8_t)(((uint16_t)setpoint_centic >> 8U) & 0xFFU);
@@ -885,28 +1280,13 @@ void ramses_build_demand_frame(
     if(!pkt || !src) {
         return;
     }
-    memset(pkt, 0, sizeof(*pkt));
-    pkt->type = RamsesFrameTypeI;
-    pkt->addr[0] = *src;
-    pkt->addr[0].valid = true;
-
-    if(dst && dst->valid) {
-        pkt->flags = RAMSES_FLAG_ADDR0 | RAMSES_FLAG_ADDR1;
-        pkt->addr[1] = *dst;
-        pkt->addr[1].valid = true;
-    } else {
-        pkt->flags = RAMSES_FLAG_ADDR0 | RAMSES_FLAG_ADDR2;
-        pkt->addr[2] = *src;
-        pkt->addr[2].valid = true;
-    }
-
+    build_common_header(pkt, src, dst, RAMSES_OPCODE_HEAT_DEMAND);
     if(demand_pct > 100U) {
         demand_pct = 100U;
     }
-    pkt->opcode = RAMSES_OPCODE_HEAT_DEMAND;
     pkt->payload_len = 2U;
     pkt->payload[0] = domain_id;
-    pkt->payload[1] = (uint8_t)(demand_pct * 2U); /* 0..100% -> 0x00..0xC8 */
+    pkt->payload[1] = (uint8_t)(demand_pct * 2U);
 }
 
 void ramses_build_pairing_frame(RamsesPacket* pkt, const RamsesNodeId* src) {
@@ -915,7 +1295,6 @@ void ramses_build_pairing_frame(RamsesPacket* pkt, const RamsesNodeId* src) {
     }
     memset(pkt, 0, sizeof(*pkt));
     pkt->type = RamsesFrameTypeI;
-    /* Standard RAMSES-II pairing offer broadcasts ADDR0=src, ADDR2=src (header 0x18) */
     pkt->flags = RAMSES_FLAG_ADDR0 | RAMSES_FLAG_ADDR2;
     pkt->addr[0] = *src;
     pkt->addr[0].valid = true;
@@ -926,7 +1305,6 @@ void ramses_build_pairing_frame(RamsesPacket* pkt, const RamsesNodeId* src) {
     uint8_t addr_bytes[3];
     ramses_node_id_encode(src, addr_bytes);
 
-    /* Three 6-byte offer tuples: ambient temp (30C9), setpoint (2309), pairing (1FC9) */
     static const uint16_t k_offer_opcodes[3] = {
         RAMSES_OPCODE_AMBIENT_TEMP,
         RAMSES_OPCODE_SETPOINT,

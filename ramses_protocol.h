@@ -1,9 +1,8 @@
 /**
  * @file ramses_protocol.h
  * @brief RAMSES-II 868 MHz telemetry protocol codec, Manchester LUTs,
- *        8N1 UART-over-FIFO framing, checksum validation, and opcode decoders.
- *
- * Compatible with open-source evofw3 / ramses_rf framing and packet layouts.
+ *        8N1 UART-over-FIFO framing, checksum validation, expanded opcode
+ *        decoders, and evofw3 ASCII TX/RX formatting.
  */
 
 #pragma once
@@ -34,11 +33,20 @@ extern "C" {
 #define RAMSES_SUMMARY_STR_LEN 64U
 #define RAMSES_LOG_LINE_LEN    192U
 
-/* Core RAMSES-II telemetry opcodes */
-#define RAMSES_OPCODE_HEAT_DEMAND  0x0008U
-#define RAMSES_OPCODE_PAIRING      0x1FC9U
-#define RAMSES_OPCODE_SETPOINT     0x2309U
-#define RAMSES_OPCODE_AMBIENT_TEMP 0x30C9U
+/* Core & expanded RAMSES-II telemetry opcodes */
+#define RAMSES_OPCODE_ZONE_NAME    0x0004U /* Zone ASCII name */
+#define RAMSES_OPCODE_HEAT_DEMAND  0x0008U /* Relay / boiler heat demand */
+#define RAMSES_OPCODE_BATTERY      0x1060U /* Device battery level */
+#define RAMSES_OPCODE_DHW_TEMP     0x1260U /* Domestic hot water temp */
+#define RAMSES_OPCODE_SYNC_CYCLE   0x1F09U /* Controller sync cycle */
+#define RAMSES_OPCODE_PAIRING      0x1FC9U /* Node discovery / pairing */
+#define RAMSES_OPCODE_FAN_SPEED    0x22F1U /* HVAC ventilation fan speed */
+#define RAMSES_OPCODE_SETPOINT     0x2309U /* Zone target setpoint */
+#define RAMSES_OPCODE_AMBIENT_TEMP 0x30C9U /* Zone ambient temperature */
+#define RAMSES_OPCODE_ZONE_DEMAND  0x3150U /* Zone heat demand */
+#define RAMSES_OPCODE_HVAC_STATUS  0x31DAU /* HVAC air quality / humidity / CO2 */
+#define RAMSES_OPCODE_BOILER_STAT  0x3EF0U /* Boiler / actuator status */
+#define RAMSES_OPCODE_ACTUATOR_MOD 0x3EF1U /* Actuator modulation cycle */
 
 /* Sentinel for unavailable / faulted temperature sensor */
 #define RAMSES_TEMP_UNAVAILABLE 0x7FFF
@@ -79,7 +87,7 @@ typedef struct {
     bool checksum_valid;
 } RamsesPacket;
 
-/** Decoded high-level telemetry values for core opcodes */
+/** Decoded high-level telemetry values for supported opcodes */
 typedef struct {
     uint16_t opcode;
     bool decoded;
@@ -89,6 +97,10 @@ typedef struct {
     bool temp_valid;
     uint8_t demand_raw;    /**< 0x00..0xC8 (0..200) */
     uint8_t demand_pct;    /**< 0..100% */
+    bool demand_valid;
+    uint8_t battery_pct;   /**< 0..100% */
+    bool battery_low;
+    bool battery_valid;
     uint16_t bind_opcode;  /**< First offered opcode in 0x1FC9 */
     RamsesNodeId bind_node;
     char label[20];
@@ -135,6 +147,12 @@ void ramses_node_id_format(const RamsesNodeId* node, char* out, size_t out_size)
 
 /** Parse a "XX:XXXXXX" string into a RamsesNodeId. Returns true on success. */
 bool ramses_node_id_parse(const char* str, RamsesNodeId* node);
+
+/** Compare two RamsesNodeId values for equality */
+bool ramses_node_id_equal(const RamsesNodeId* a, const RamsesNodeId* b);
+
+/** Return short device class tag for a RAMSES-II 6-bit device type (e.g., "CTL", "TRV") */
+const char* ramses_device_class_name(uint8_t dev_type);
 
 /** Return the primary source address (ADDR0, falling back to ADDR2) */
 RamsesNodeId ramses_packet_get_src(const RamsesPacket* pkt);
@@ -194,7 +212,7 @@ RamsesStreamStatus ramses_rx_stream_feed(
     int16_t rssi_dbm,
     RamsesPacket* out_pkt);
 
-/* ---- Core telemetry opcode decoding & builder helpers ---- */
+/* ---- Telemetry opcode decoding, evofw3 ASCII codec & builders ---- */
 
 /** Return short human-readable string for frame type ("RQ", "I", "W", "RP") */
 const char* ramses_frame_type_str(RamsesFrameType type);
@@ -205,8 +223,24 @@ const char* ramses_opcode_name(uint16_t opcode);
 /** Decode telemetry fields and human-readable value string for a parsed packet */
 void ramses_decode_telemetry(const RamsesPacket* pkt, RamsesTelemetry* out);
 
-/** Format an evofw3 / ramses_rf compatible diagnostic log line */
+/** Format an evofw3 / ramses_rf compatible log / USB serial line */
 size_t ramses_format_log_line(const RamsesPacket* pkt, char* out, size_t out_size);
+
+/**
+ * Parse an evofw3 / ramses_rf ASCII TX command line into a RamsesPacket:
+ *   "I --- 34:000001 01:145038 --:------ 30C9 003 00079E"
+ * (also accepts an optional leading "--- " or RSSI token).
+ * Returns true if parsed into a valid transmittable packet.
+ */
+bool ramses_parse_evofw3_tx_line(const char* line, RamsesPacket* out_pkt);
+
+/** Build a standard RAMSES-II 'I' ambient temperature frame (opcode 0x30C9) */
+void ramses_build_ambient_frame(
+    RamsesPacket* pkt,
+    const RamsesNodeId* src,
+    const RamsesNodeId* dst,
+    uint8_t zone_idx,
+    int16_t temp_centic);
 
 /** Build a standard RAMSES-II 'I' target setpoint frame (opcode 0x2309) */
 void ramses_build_setpoint_frame(

@@ -1,7 +1,7 @@
 /**
  * @file cc1101_ramses.h
  * @brief Low-level CC1101 Sub-GHz SPI driver and hardware packet-engine
- *        RX/TX FIFO worker for RAMSES-II (868.300 MHz, 38.4 kbaud 2-GFSK).
+ *        RX/TX FIFO worker for RAMSES-II (868.300 MHz +-50 kHz, 38.4 kbaud 2-GFSK).
  */
 
 #pragma once
@@ -17,7 +17,8 @@ extern "C" {
 #endif
 
 /** Center frequency matching evofw3 / RAMSES-II (868.300 MHz) */
-#define CC1101_RAMSES_FREQ_HZ 868300000UL
+#define CC1101_RAMSES_FREQ_HZ            868300000UL
+#define CC1101_RAMSES_FREQ_OFFSET_MAX_HZ 50000L
 
 /** Radio hardware backend selection */
 typedef enum {
@@ -41,6 +42,7 @@ typedef struct {
     bool freq_locked;
     bool tx_allowed;
     uint32_t frequency_hz;
+    int32_t freq_offset_hz;
     uint8_t chip_partnum;
     uint8_t chip_version;
     uint8_t marcstate;
@@ -83,8 +85,13 @@ void cc1101_ramses_stop(Cc1101Ramses* radio);
 bool cc1101_ramses_switch_radio(Cc1101Ramses* radio, Cc1101RadioSource target);
 
 /**
+ * Apply frequency fine-tuning offset in Hz (clamped to +-50 kHz) and re-calibrate PLL.
+ */
+bool cc1101_ramses_set_freq_offset(Cc1101Ramses* radio, int32_t offset_hz);
+
+/**
  * Transmit a RAMSES-II packet via the CC1101 hardware TX FIFO, then re-arm RX.
- * Safe to call from GUI / main thread.
+ * Safe to call from GUI / main thread or USB bridge thread.
  */
 Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* pkt);
 

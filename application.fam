@@ -6,10 +6,11 @@ App(
     requires=[
         "gui",
         "storage",
+        "notification",
     ],
     stack_size=4 * 1024,
     fap_category="Sub-GHz",
-    fap_version="1.0",
-    fap_description="RAMSES-II 868 MHz telemetry decoder and node simulator",
+    fap_version="2.0",
+    fap_description="RAMSES-II 868 MHz telemetry decoder, node simulator, and evofw3 USB gateway",
     fap_author="RAMSES-II Interop",
 )

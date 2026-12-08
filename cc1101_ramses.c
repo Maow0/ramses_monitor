@@ -2,16 +2,6 @@
  * @file cc1101_ramses.c
  * @brief Low-level CC1101 SPI register configuration and hardware packet-engine
  *        RX/TX FIFO driver for RAMSES-II on Flipper Zero.
- *
- * Uses Flipper Zero's public furi_hal_spi / furi_hal_subghz / furi_hal_gpio APIs
- * and lib/drivers/cc1101_regs.h so the .fap builds cleanly with standard ufbt/fbt.
- *
- * Important hardware note:
- * On Flipper Zero's internal CC1101, GDO2 (CC1101_IOCFG2) drives the onboard RF
- * antenna band switch. We call furi_hal_subghz_set_frequency_and_path(868300000)
- * to lock the 868 MHz RF path and never overwrite IOCFG2 on the internal radio.
- * On external CC1101 modules (CS=PA4, GDO0=PB2), IOCFG2 is configured as a
- * sync-word indicator (0x06) for bench diagnostics.
  */
 
 #include "cc1101_ramses.h"
@@ -41,24 +31,14 @@
 #define MARCSTATE_TXFIFO_UNDERFLOW 0x16U
 
 /* FIFO parameters */
-#define CC1101_FIFO_SIZE         64U
-#define CC1101_RX_FIFOTHR_REG    0x01U /* RX FIFO threshold = 8 bytes */
-#define CC1101_TX_FIFOTHR_REG    0x07U /* TX FIFO threshold = 33 bytes */
-#define CC1101_SPI_TIMEOUT_MS    250U
-#define CC1101_MISO_TIMEOUT_US   10000U
-#define CC1101_STATE_TIMEOUT_US  20000U
-#define CC1101_FRAME_TIMEOUT_MS  80U /* Max duration of a RAMSES-II frame at 38.4 kbaud */
+#define CC1101_FIFO_SIZE        64U
+#define CC1101_RX_FIFOTHR_REG   0x01U /* RX FIFO threshold = 8 bytes */
+#define CC1101_TX_FIFOTHR_REG   0x07U /* TX FIFO threshold = 33 bytes */
+#define CC1101_SPI_TIMEOUT_MS   250U
+#define CC1101_MISO_TIMEOUT_US  10000U
+#define CC1101_STATE_TIMEOUT_US 20000U
+#define CC1101_FRAME_TIMEOUT_MS 80U
 
-/*
- * RAMSES-II CC1101 register profile (26 MHz crystal, evofw3 compatible):
- * - Center freq: 868.299866 MHz (FREQ2=0x21, FREQ1=0x65, FREQ0=0x6A)
- * - Modulation:  2-GFSK (MDMCFG2.MOD_FORMAT=001), 16/16 sync word in RX (0x12)
- * - Deviation:   50.78 kHz (DEVIATN=0x50: E=5, M=0)
- * - RX filter:   203.1 kHz (MDMCFG4=0x8A: CHANBW_E=2, CHANBW_M=0, DRATE_E=10)
- * - Symbol rate: 38,383.5 baud (MDMCFG4[3:0]=0xA, MDMCFG3=0x83)
- * - Sync word:   0xFF 0x00 (matches 8N1 UART-framed RAMSES-II sync sequence)
- * - Packet mode: Normal FIFO, CRC off, infinite length (PKTCTRL0=0x02)
- */
 typedef struct {
     uint8_t reg;
     uint8_t val;
@@ -75,9 +55,6 @@ static const Cc1101RegPair k_ramses_regs[] = {
     {CC1101_CHANNR, 0x00U},
     {CC1101_FSCTRL1, 0x06U},        /* IF = 152.3 kHz for ~203 kHz RX BW */
     {CC1101_FSCTRL0, 0x00U},
-    {CC1101_FREQ2, 0x21U},          /* 868.300 MHz (26 MHz XOSC) */
-    {CC1101_FREQ1, 0x65U},
-    {CC1101_FREQ0, 0x6AU},
     {CC1101_MDMCFG4, 0x8AU},        /* BW = 203.1 kHz, DRATE_E = 10 */
     {CC1101_MDMCFG3, 0x83U},        /* DRATE_M = 131 -> 38,383.5 baud */
     {CC1101_MDMCFG2, 0x12U},        /* 2-GFSK, DC filter on, 16/16 sync word */
@@ -120,6 +97,8 @@ struct Cc1101Ramses {
     bool ext_detected;
     bool int_registered;
 
+    int32_t freq_offset_hz;
+    uint32_t tuned_freq_hz;
     uint8_t chip_partnum;
     uint8_t chip_version;
     volatile int16_t last_rssi_dbm;
@@ -194,7 +173,8 @@ static bool cc_read_reg_locked(const FuriHalSpiBusHandle* handle, uint8_t reg, u
 }
 
 /* Safe double-read for CC1101 status registers per TI errata SWRS061 */
-static bool cc_read_status_locked(const FuriHalSpiBusHandle* handle, uint8_t status_reg, uint8_t* out) {
+static bool
+    cc_read_status_locked(const FuriHalSpiBusHandle* handle, uint8_t status_reg, uint8_t* out) {
     uint8_t addr = (uint8_t)(status_reg | CC1101_BURST);
     uint8_t v1 = 0U;
     uint8_t v2 = 0U;
@@ -242,7 +222,8 @@ static bool cc_read_fifo_locked(const FuriHalSpiBusHandle* handle, uint8_t* dst,
     return true;
 }
 
-static bool cc_write_fifo_locked(const FuriHalSpiBusHandle* handle, const uint8_t* src, uint8_t len) {
+static bool
+    cc_write_fifo_locked(const FuriHalSpiBusHandle* handle, const uint8_t* src, uint8_t len) {
     if(len == 0U || len > CC1101_FIFO_SIZE) {
         return false;
     }
@@ -269,6 +250,42 @@ static bool cc_wait_marcstate_locked(
     return false;
 }
 
+static bool cc_apply_frequency_locked(
+    const FuriHalSpiBusHandle* handle,
+    uint32_t target_hz,
+    uint32_t* out_real_hz) {
+    uint64_t freq_word = ((uint64_t)target_hz * (uint64_t)CC1101_FDIV) / (uint64_t)CC1101_QUARTZ;
+    uint8_t exp_f2 = (uint8_t)((freq_word >> 16U) & 0xFFU);
+    uint8_t exp_f1 = (uint8_t)((freq_word >> 8U) & 0xFFU);
+    uint8_t exp_f0 = (uint8_t)(freq_word & 0xFFU);
+
+    if(!cc_write_reg_locked(handle, CC1101_FREQ2, exp_f2) ||
+       !cc_write_reg_locked(handle, CC1101_FREQ1, exp_f1) ||
+       !cc_write_reg_locked(handle, CC1101_FREQ0, exp_f0)) {
+        return false;
+    }
+
+    uint8_t f2 = 0U;
+    uint8_t f1 = 0U;
+    uint8_t f0 = 0U;
+    if(!cc_read_reg_locked(handle, CC1101_FREQ2, &f2) ||
+       !cc_read_reg_locked(handle, CC1101_FREQ1, &f1) ||
+       !cc_read_reg_locked(handle, CC1101_FREQ0, &f0) ||
+       f2 != exp_f2 || f1 != exp_f1 || f0 != exp_f0) {
+        return false;
+    }
+
+    if(!cc_strobe_locked(handle, CC1101_STROBE_SCAL, NULL) ||
+       !cc_wait_marcstate_locked(handle, MARCSTATE_IDLE, CC1101_STATE_TIMEOUT_US)) {
+        return false;
+    }
+
+    if(out_real_hz) {
+        *out_real_hz = (uint32_t)((freq_word * (uint64_t)CC1101_QUARTZ) / (uint64_t)CC1101_FDIV);
+    }
+    return true;
+}
+
 static int16_t cc_rssi_raw_to_dbm(uint8_t raw) {
     if(raw >= 128U) {
         return (int16_t)(((int16_t)raw - 256) / 2 - 74);
@@ -276,7 +293,7 @@ static int16_t cc_rssi_raw_to_dbm(uint8_t raw) {
     return (int16_t)((int16_t)raw / 2 - 74);
 }
 
-/* ---- GDO0 EXTI callback (runs in ISR context: never touch SPI here!) ---- */
+/* ---- GDO0 EXTI callback (runs in ISR context) ---- */
 
 static void cc1101_gdo0_isr(void* ctx) {
     Cc1101Ramses* radio = (Cc1101Ramses*)ctx;
@@ -288,7 +305,7 @@ static void cc1101_gdo0_isr(void* ctx) {
     }
 }
 
-/* ---- Internal radio configuration / teardown helpers ---- */
+/* ---- Hardware configuration / teardown ---- */
 
 static void cc1101_detach_gdo0(Cc1101Ramses* radio) {
     if(radio->int_registered && radio->gdo0_pin) {
@@ -320,7 +337,6 @@ static bool cc1101_enter_rx_locked(Cc1101Ramses* radio) {
         ok = cc_strobe_locked(h, CC1101_STROBE_SFRX, NULL);
     }
     if(ok) {
-        /* RX mode: 2-GFSK + 16/16 sync word (0xFF 0x00), GDO0 = RX FIFO threshold */
         ok = cc_write_reg_locked(h, CC1101_MDMCFG2, 0x12U) &&
              cc_write_reg_locked(h, CC1101_FIFOTHR, CC1101_RX_FIFOTHR_REG) &&
              cc_write_reg_locked(h, CC1101_IOCFG0, CC1101IocfgRxFifoThreshold) &&
@@ -341,14 +357,21 @@ static bool cc1101_enter_rx_locked(Cc1101Ramses* radio) {
     return ok;
 }
 
+static uint32_t cc1101_target_freq_hz(const Cc1101Ramses* radio) {
+    int64_t f = (int64_t)CC1101_RAMSES_FREQ_HZ + (int64_t)radio->freq_offset_hz;
+    return (uint32_t)f;
+}
+
 static bool cc1101_configure_hardware(Cc1101Ramses* radio, Cc1101RadioSource source) {
+    uint32_t target_hz = cc1101_target_freq_hz(radio);
+
     if(source == Cc1101RadioInternal) {
         radio->spi_handle = &furi_hal_spi_bus_handle_subghz;
         radio->gdo0_pin = furi_hal_subghz_get_data_gpio();
 
-        /* Reset internal radio and lock onboard 868 MHz RF switch path (sets IOCFG2!) */
+        /* Lock onboard 868 MHz RF switch path (sets IOCFG2!) */
         furi_hal_subghz_reset();
-        furi_hal_subghz_set_frequency_and_path(CC1101_RAMSES_FREQ_HZ);
+        furi_hal_subghz_set_frequency_and_path(target_hz);
     } else {
         radio->spi_handle = &furi_hal_spi_bus_handle_external;
         radio->gdo0_pin = &gpio_ext_pb2;
@@ -374,7 +397,6 @@ static bool cc1101_configure_hardware(Cc1101Ramses* radio, Cc1101RadioSource sou
              cc_read_status_locked(h, CC1101_STATUS_VERSION, &ver);
     }
 
-    /* Validate CC1101 silicon signature (VERSION is 0x04 or 0x14; never 0x00 or 0xFF) */
     if(ok && (ver == 0x00U || ver == 0xFFU)) {
         ok = false;
     }
@@ -386,12 +408,10 @@ static bool cc1101_configure_hardware(Cc1101Ramses* radio, Cc1101RadioSource sou
             radio->ext_detected = true;
         }
 
-        /* Write RAMSES-II register table (note: IOCFG2 is intentionally omitted!) */
         for(size_t i = 0U; i < (sizeof(k_ramses_regs) / sizeof(k_ramses_regs[0])) && ok; i++) {
             ok = cc_write_reg_locked(h, k_ramses_regs[i].reg, k_ramses_regs[i].val);
         }
 
-        /* On external CC1101 only, expose Sync Word detect on GDO2 for bench probing */
         if(ok && source == Cc1101RadioExternal) {
             ok = cc_write_reg_locked(h, CC1101_IOCFG2, CC1101IocfgSyncWord);
         }
@@ -400,19 +420,8 @@ static bool cc1101_configure_hardware(Cc1101Ramses* radio, Cc1101RadioSource sou
             ok = cc_write_patable_locked(h, k_ramses_patable);
         }
 
-        /* Verify frequency registers & run synthesizer calibration */
-        uint8_t f2 = 0U;
-        uint8_t f1 = 0U;
-        uint8_t f0 = 0U;
         if(ok) {
-            ok = cc_read_reg_locked(h, CC1101_FREQ2, &f2) &&
-                 cc_read_reg_locked(h, CC1101_FREQ1, &f1) &&
-                 cc_read_reg_locked(h, CC1101_FREQ0, &f0) &&
-                 (f2 == 0x21U && f1 == 0x65U && f0 == 0x6AU);
-        }
-        if(ok) {
-            ok = cc_strobe_locked(h, CC1101_STROBE_SCAL, NULL) &&
-                 cc_wait_marcstate_locked(h, MARCSTATE_IDLE, CC1101_STATE_TIMEOUT_US);
+            ok = cc_apply_frequency_locked(h, target_hz, &radio->tuned_freq_hz);
         }
     }
 
@@ -440,10 +449,10 @@ static bool cc1101_configure_hardware(Cc1101Ramses* radio, Cc1101RadioSource sou
     radio->radio_ready = true;
     FURI_LOG_I(
         TAG,
-        "CC1101 (%s) ready: part=0x%02X ver=0x%02X freq=868.300MHz",
+        "CC1101 (%s) ready: ver=0x%02X freq=%luHz",
         source == Cc1101RadioInternal ? "INT" : "EXT",
-        (unsigned)part,
-        (unsigned)ver);
+        (unsigned)ver,
+        (unsigned long)radio->tuned_freq_hz);
     return true;
 }
 
@@ -456,7 +465,6 @@ static void cc1101_shutdown_hardware(Cc1101Ramses* radio) {
 
     if(radio->radio_ready && radio->spi_handle) {
         if(radio->active_radio == Cc1101RadioInternal) {
-            /* Cleanly restore Flipper's internal CC1101 to isolated sleep state */
             furi_hal_spi_acquire(radio->spi_handle);
             cc_strobe_locked(radio->spi_handle, CC1101_STROBE_SIDLE, NULL);
             cc_strobe_locked(radio->spi_handle, CC1101_STROBE_SFRX, NULL);
@@ -497,7 +505,6 @@ static int32_t cc1101_ramses_worker(void* ctx) {
     int16_t frame_rssi_dbm = -100;
 
     while(true) {
-        /* Poll quickly while actively draining a frame; otherwise sleep on GDO0 EXTI */
         uint32_t wait_ticks = in_frame ? furi_ms_to_ticks(2U) : furi_ms_to_ticks(50U);
         uint32_t flags = furi_thread_flags_wait(
             WORKER_FLAG_STOP | WORKER_FLAG_GDO0, FuriFlagWaitAny, wait_ticks);
@@ -533,7 +540,6 @@ static int32_t cc1101_ramses_worker(void* ctx) {
         }
 
         if(rx_count > 0U && !overflow) {
-            /* Capture live RSSI when frame bytes first appear */
             if(!in_frame && cc_read_status_locked(h, CC1101_STATUS_RSSI, &rssi_raw)) {
                 frame_rssi_dbm = cc_rssi_raw_to_dbm(rssi_raw);
                 radio->last_rssi_dbm = frame_rssi_dbm;
@@ -544,7 +550,6 @@ static int32_t cc1101_ramses_worker(void* ctx) {
             }
         }
 
-        /* Periodically sample noise-floor RSSI & MARCSTATE when idle */
         uint32_t now = furi_get_tick();
         if(!in_frame && (now - last_rssi_tick) >= furi_ms_to_ticks(250U)) {
             last_rssi_tick = now;
@@ -595,7 +600,6 @@ static int32_t cc1101_ramses_worker(void* ctx) {
         void* cb_ctx = radio->rx_cb_ctx;
         furi_mutex_release(radio->mutex);
 
-        /* Deliver validated packet outside radio mutex so GUI/storage never blocks RX */
         if(pkt_ready && cb) {
             cb(&decoded_pkt, cb_ctx);
         }
@@ -614,6 +618,7 @@ Cc1101Ramses* cc1101_ramses_alloc(void) {
     radio->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     furi_check(radio->mutex != NULL);
     radio->last_rssi_dbm = -110;
+    radio->tuned_freq_hz = CC1101_RAMSES_FREQ_HZ;
     ramses_rx_stream_reset(&radio->rx_stream);
 
     return radio;
@@ -658,8 +663,8 @@ bool cc1101_ramses_start(Cc1101Ramses* radio, Cc1101RadioSource source) {
     bool ok = cc1101_configure_hardware(radio, source);
     if(ok) {
         radio->running = true;
-        radio->worker = furi_thread_alloc_ex(
-            "RamsesRadioWorker", 2048U, cc1101_ramses_worker, radio);
+        radio->worker =
+            furi_thread_alloc_ex("RamsesRadioWorker", 2048U, cc1101_ramses_worker, radio);
         furi_thread_set_priority(radio->worker, FuriThreadPriorityHigh);
         furi_thread_start(radio->worker);
     }
@@ -711,8 +716,41 @@ bool cc1101_ramses_switch_radio(Cc1101Ramses* radio, Cc1101RadioSource target) {
     cc1101_shutdown_hardware(radio);
     bool ok = cc1101_configure_hardware(radio, target);
     if(!ok && target == Cc1101RadioExternal) {
-        /* Fallback cleanly to internal CC1101 so monitoring remains operational */
         cc1101_configure_hardware(radio, Cc1101RadioInternal);
+    }
+    furi_mutex_release(radio->mutex);
+    return ok;
+}
+
+bool cc1101_ramses_set_freq_offset(Cc1101Ramses* radio, int32_t offset_hz) {
+    if(!radio) {
+        return false;
+    }
+    if(offset_hz < -CC1101_RAMSES_FREQ_OFFSET_MAX_HZ) {
+        offset_hz = -CC1101_RAMSES_FREQ_OFFSET_MAX_HZ;
+    } else if(offset_hz > CC1101_RAMSES_FREQ_OFFSET_MAX_HZ) {
+        offset_hz = CC1101_RAMSES_FREQ_OFFSET_MAX_HZ;
+    }
+
+    furi_mutex_acquire(radio->mutex, FuriWaitForever);
+    radio->freq_offset_hz = offset_hz;
+    uint32_t target_hz = cc1101_target_freq_hz(radio);
+
+    if(!radio->radio_ready || !radio->spi_handle) {
+        radio->tuned_freq_hz = target_hz;
+        furi_mutex_release(radio->mutex);
+        return true;
+    }
+
+    const FuriHalSpiBusHandle* h = radio->spi_handle;
+    furi_hal_spi_acquire(h);
+    bool ok = cc_strobe_locked(h, CC1101_STROBE_SIDLE, NULL) &&
+              cc_wait_marcstate_locked(h, MARCSTATE_IDLE, CC1101_STATE_TIMEOUT_US) &&
+              cc_apply_frequency_locked(h, target_hz, &radio->tuned_freq_hz);
+    furi_hal_spi_release(h);
+
+    if(ok) {
+        ok = cc1101_enter_rx_locked(radio);
     }
     furi_mutex_release(radio->mutex);
     return ok;
@@ -723,8 +761,8 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
         return Cc1101TxError;
     }
 
-    /* Enforce regional RF policy before keying transmitter */
-    if(!furi_hal_region_is_frequency_allowed(CC1101_RAMSES_FREQ_HZ)) {
+    uint32_t check_hz = cc1101_target_freq_hz(radio);
+    if(!furi_hal_region_is_frequency_allowed(check_hz)) {
         return Cc1101TxRegionBlocked;
     }
 
@@ -743,7 +781,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
     const FuriHalSpiBusHandle* h = radio->spi_handle;
     bool ok = true;
 
-    /* Pause GDO0 RX interrupts while we stream the TX FIFO deterministically */
     if(radio->int_registered && radio->gdo0_pin) {
         furi_hal_gpio_disable_int_callback(radio->gdo0_pin);
     }
@@ -754,12 +791,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
          cc_strobe_locked(h, CC1101_STROBE_SFTX, NULL);
 
     if(ok) {
-        /*
-         * TX mode: 2-GFSK without hardware preamble/sync (MDMCFG2=0x10) because
-         * ota_buf already carries exact 8N1-packed evofw3 preamble + 0xFF 0x00 +
-         * 0x33 0x55 0x53 header. Use fixed length if <= 255 bytes so CC1101 exits
-         * TX automatically on the exact final byte without TXFIFO_UNDERFLOW.
-         */
         bool use_fixed = (ota_len <= 255U);
         ok = cc_write_reg_locked(h, CC1101_MDMCFG2, 0x10U) &&
              cc_write_reg_locked(h, CC1101_FIFOTHR, CC1101_TX_FIFOTHR_REG) &&
@@ -770,7 +801,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
 
     size_t sent = 0U;
     if(ok) {
-        /* Prime TX FIFO with up to 60 bytes before strobing STX */
         uint8_t chunk = (ota_len > 60U) ? 60U : (uint8_t)ota_len;
         ok = cc_write_fifo_locked(h, ota_buf, chunk);
         if(ok) {
@@ -779,8 +809,7 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
         }
     }
 
-    /* Stream remaining bytes as TX FIFO drains below threshold */
-    FuriHalCortexTimer tx_deadline = furi_hal_cortex_timer_get(150000U); /* 150 ms max */
+    FuriHalCortexTimer tx_deadline = furi_hal_cortex_timer_get(150000U);
     while(ok && sent < ota_len) {
         if(furi_hal_cortex_timer_is_expired(tx_deadline)) {
             ok = false;
@@ -792,7 +821,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
             break;
         }
         if((txbytes_reg & 0x80U) != 0U) {
-            /* TXFIFO underflow */
             ok = false;
             break;
         }
@@ -811,7 +839,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
         }
     }
 
-    /* Wait for final byte to leave PA and return to IDLE */
     if(ok) {
         if(ota_len <= 255U) {
             ok = cc_wait_marcstate_locked(h, MARCSTATE_IDLE, 100000U);
@@ -828,7 +855,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
         }
     }
 
-    /* Restore infinite packet mode register for RX */
     cc_write_reg_locked(h, CC1101_PKTCTRL0, 0x02U);
     cc_write_reg_locked(h, CC1101_PKTLEN, 0xFFU);
     cc_strobe_locked(h, CC1101_STROBE_SFTX, NULL);
@@ -838,7 +864,6 @@ Cc1101TxResult cc1101_ramses_transmit(Cc1101Ramses* radio, const RamsesPacket* p
         radio->tx_packets++;
     }
 
-    /* Re-arm hardware sync-word RX and re-enable GDO0 EXTI */
     cc1101_enter_rx_locked(radio);
     if(radio->int_registered && radio->gdo0_pin) {
         furi_hal_gpio_enable_int_callback(radio->gdo0_pin);
@@ -859,8 +884,9 @@ void cc1101_ramses_get_status(Cc1101Ramses* radio, Cc1101RamsesStatus* out_statu
     out_status->radio_ready = radio->radio_ready;
     out_status->ext_detected = radio->ext_detected;
     out_status->freq_locked = radio->freq_locked;
-    out_status->tx_allowed = furi_hal_region_is_frequency_allowed(CC1101_RAMSES_FREQ_HZ);
-    out_status->frequency_hz = CC1101_RAMSES_FREQ_HZ;
+    out_status->frequency_hz = radio->tuned_freq_hz;
+    out_status->freq_offset_hz = radio->freq_offset_hz;
+    out_status->tx_allowed = furi_hal_region_is_frequency_allowed(radio->tuned_freq_hz);
     out_status->chip_partnum = radio->chip_partnum;
     out_status->chip_version = radio->chip_version;
     out_status->marcstate = radio->last_marcstate;
