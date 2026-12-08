@@ -1,0 +1,6 @@
+dist/
+.ufbt/
+*.o
+*.elf
+*.fap
+__pycache__/

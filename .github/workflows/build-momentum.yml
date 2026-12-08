@@ -1,0 +1,85 @@
+name: Build RAMSES-II Monitor (Momentum Firmware)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build FAP (Momentum ${{ matrix.channel }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [ release, development ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uFBT
+        run: python -m pip install --upgrade pip ufbt
+
+      - name: Fetch Momentum Firmware SDK (${{ matrix.channel }})
+        run: |
+          ufbt update \
+            --index-url="https://up.momentum-fw.dev/firmware/directory.json" \
+            --channel="${{ matrix.channel }}"
+
+      - name: Build ramses_monitor.fap
+        run: ufbt
+
+      - name: Stage artifact
+        run: |
+          mkdir -p out
+          cp dist/ramses_monitor.fap "out/ramses_monitor-momentum-${{ matrix.channel }}.fap"
+          cp dist/ramses_monitor.fap "out/ramses_monitor.fap"
+          ls -lh out/
+
+      - name: Upload FAP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ramses_monitor-momentum-${{ matrix.channel }}
+          path: out/ramses_monitor.fap
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release FAP
+        uses: actions/download-artifact@v4
+        with:
+          name: ramses_monitor-momentum-release
+          path: release-assets/release
+
+      - name: Download development FAP
+        uses: actions/download-artifact@v4
+        with:
+          name: ramses_monitor-momentum-development
+          path: release-assets/development
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release-upload
+          cp release-assets/release/ramses_monitor.fap release-upload/ramses_monitor-mntm-release.fap
+          cp release-assets/development/ramses_monitor.fap release-upload/ramses_monitor-mntm-dev.fap
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-upload/*.fap
+          generate_release_notes: true

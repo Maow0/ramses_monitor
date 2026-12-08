@@ -1,0 +1,15 @@
+App(
+    appid="ramses_monitor",
+    name="RAMSES-II Monitor",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="ramses_monitor_app",
+    requires=[
+        "gui",
+        "storage",
+    ],
+    stack_size=4 * 1024,
+    fap_category="Sub-GHz",
+    fap_version="1.0",
+    fap_description="RAMSES-II 868 MHz telemetry decoder and node simulator",
+    fap_author="RAMSES-II Interop",
+)
