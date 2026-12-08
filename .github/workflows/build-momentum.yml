@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        channel: [ release, development ]
+        channel: [ release, dev ]
 
     steps:
       - name: Checkout repository
@@ -66,17 +66,17 @@ jobs:
           name: ramses_monitor-momentum-release
           path: release-assets/release
 
-      - name: Download development FAP
+      - name: Download dev FAP
         uses: actions/download-artifact@v4
         with:
-          name: ramses_monitor-momentum-development
-          path: release-assets/development
+          name: ramses_monitor-momentum-dev
+          path: release-assets/dev
 
       - name: Prepare release files
         run: |
           mkdir -p release-upload
           cp release-assets/release/ramses_monitor.fap release-upload/ramses_monitor-mntm-release.fap
-          cp release-assets/development/ramses_monitor.fap release-upload/ramses_monitor-mntm-dev.fap
+          cp release-assets/dev/ramses_monitor.fap release-upload/ramses_monitor-mntm-dev.fap
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
